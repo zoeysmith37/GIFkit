@@ -245,7 +245,7 @@ Severity:
 - **Medium:** wrong result, or a false prompt.
 - **Low:** confusing, but recoverable.
 
-All findings were reachable in 1.9.0 and are fixed after it.
+All findings were reachable in 1.9.0 and are fixed in 1.9.1.
 
 | # | Sev | Invalid state or transition | How to reach it | Evidence | Test |
 |---|---|---|---|---|---|
