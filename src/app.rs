@@ -37,6 +37,9 @@ use spin::Spin;
 mod smoke;
 #[path = "handbook.rs"]
 mod handbook;
+#[cfg(test)]
+#[path = "app_tests.rs"]
+mod app_tests;
 
 // ================================================================ tools
 
@@ -341,7 +344,8 @@ enum JobOutput {
     Baked(anyhow::Result<(Animation, Stack)>),
     Loaded(anyhow::Result<(Animation, Option<PathBuf>, Option<u64>)>),
     Info(anyhow::Result<String>),
-    Overlay(anyhow::Result<OverlaySource>),
+    /// a picture loaded: for a new image layer, or for the image layer (id) to swap it into
+    Overlay(Option<u64>, anyhow::Result<OverlaySource>),
     /// target-size search result to apply
     Fit(anyhow::Result<crate::target::Fit>),
     ProjectLoaded(anyhow::Result<(crate::project::Project, PathBuf)>),
@@ -392,6 +396,29 @@ struct Job {
     rx: Receiver<JobOutput>,
     progress: Arc<AtomicUsize>,
     total: usize,
+    /// what the document was when it started (see [`Basis`])
+    basis: Basis,
+}
+
+/// What a background job's result was worked out from: the frames
+/// (`version`), the layers and settings (`live`) and the frame plan. A result
+/// that replaces frames or layers is only put in if these haven't moved on
+/// while it ran, so edits made meanwhile (or an undo) aren't thrown away.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Basis {
+    version: u64,
+    /// the layers and frame edits
+    layers: u64,
+    /// those plus the compression settings: everything a project file keeps
+    live: u64,
+    plan: u64,
+}
+
+impl Basis {
+    /// The frames, layers and plan are as they were (compression may differ).
+    fn same_picture(&self, now: &Basis) -> bool {
+        (self.version, self.layers, self.plan) == (now.version, now.layers, now.plan)
+    }
 }
 
 struct CmpResult {
@@ -1234,7 +1261,6 @@ pub struct GifKitApp {
     dupe_found: Option<((u64, u64, u32), usize)>,
     dupe_keep_time: bool,
     /// an image layer waiting for its new picture to load
-    replace_image: Option<u64>,
     /// Alt held this frame (for edits that go to every picked layer)
     alt_down: bool,
     /// a group's row picked: the panel's opacity and blend are the group's
@@ -1303,6 +1329,8 @@ pub struct GifKitApp {
     after_save: Option<Pending>,
     /// the question was answered: let the window close
     quitting: bool,
+    /// the window was closed while a job ran: close once it's done
+    close_after_job: bool,
     /// changing a motion value at a frame without a keyframe adds one
     tl_autokey: bool,
     /// Draw Path: a drag on the preview becomes the selected layer's motion
@@ -1894,6 +1922,10 @@ fn toolbar_sep(ui: &mut egui::Ui) {
 const TOOLBAR_H: f32 = 30.0;
 /// Height of quick-pick chips and choice buttons.
 const CHIP_H: f32 = 30.0;
+/// Narrowest a spin box with a one-letter name ("W  480 px") stays readable.
+const SPIN_PAIR_W: f32 = 84.0;
+/// Narrowest a spin box with a word for a name ("Bottom  0 px") stays readable.
+const SPIN_NAMED_W: f32 = 124.0;
 /// Space between the boxes of the inspector (Kirigami largeSpacing + a bit).
 const GROUP_GAP: f32 = 12.0;
 
@@ -3037,12 +3069,14 @@ fn form_row_once<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::
 
 fn form_row_raw<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
-        let (r, _) = ui.allocate_exact_size(vec2(FORM_LABEL_W, CHIP_H), Sense::hover());
-        if !label.is_empty() {
-            // KDE form labels end with a colon
-            let text = if label.ends_with(':') { label.to_string() } else { format!("{label}:") };
+        let galley = (!label.is_empty()).then(|| form_label_galley(ui, label));
+        let h = galley.as_ref().map_or(CHIP_H, |g| (g.size().y + 8.0).max(CHIP_H));
+        let (r, _) = ui.allocate_exact_size(vec2(FORM_LABEL_W, h), Sense::hover());
+        if let Some(g) = galley {
             let col = if ui.is_enabled() { p().fg } else { p().fg_muted };
-            ui.painter().text(r.right_center() - vec2(2.0, 0.0), egui::Align2::RIGHT_CENTER, text, egui::TextStyle::Body.resolve(ui.style()), col);
+            // centred on the first row of controls, like a one-line label
+            let top = if g.rows.len() > 1 { r.top() + 4.0 } else { r.top() + (CHIP_H - g.size().y) / 2.0 };
+            ui.painter().galley(pos2(r.right() - 2.0, top), g, col);
         }
         let w = (ui.available_width() - 1.0).max(40.0);
         ui.vertical(|ui| {
@@ -3053,6 +3087,19 @@ fn form_row_raw<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::U
         .inner
     })
     .inner
+}
+
+/// A form label, right-aligned in its column. One too long for the column
+/// goes onto two lines, as KDE's do, rather than spilling out of the panel.
+fn form_label_galley(ui: &egui::Ui, label: &str) -> std::sync::Arc<egui::Galley> {
+    // KDE form labels end with a colon
+    let text = if label.ends_with(':') { label.to_string() } else { format!("{label}:") };
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let mut job = egui::text::LayoutJob::simple(text, font, Color32::PLACEHOLDER, FORM_LABEL_W - 4.0);
+    job.halign = egui::Align::RIGHT;
+    job.wrap.max_rows = 2;
+    job.wrap.break_anywhere = false;
+    ui.ctx().fonts_mut(|f| f.layout_job(job))
 }
 
 /// Run `add` in a cell of exactly `size`, controls centred vertically.
@@ -3344,7 +3391,7 @@ fn chevron(ui: &egui::Ui, rect: Rect, visuals: &egui::style::WidgetVisuals, _ope
 /// A frame rate: typed in, or picked from the common ones.
 fn fps_picker(ui: &mut egui::Ui, id: &str, fps: &mut f64) -> egui::Response {
     let mut out = None;
-    even_grid(ui, 2, 0.0, |ui, i, size| {
+    even_grid(ui, 2, SPIN_PAIR_W, |ui, i, size| {
         if i == 0 {
             let r = spin(ui, size, fps, 1.0, |d| d.range(io::MIN_FPS..=io::MAX_FPS).speed(0.1).max_decimals(3).suffix(" fps"));
             out = Some(r);
@@ -3391,6 +3438,16 @@ fn combo<T: PartialEq + Copy>(ui: &mut egui::Ui, id: &str, current: &mut T, item
 
 
 /// Breeze radio button: an accent ring with a dot when chosen.
+/// A checkbox or radio label on a line of its own wraps, as KDE's do; one
+/// sharing a row with other controls (or in an even grid) is cut short.
+fn choice_wrap(ui: &egui::Ui) -> egui::TextWrapMode {
+    if ui.layout().is_horizontal() || ui.style().wrap_mode == Some(egui::TextWrapMode::Truncate) {
+        egui::TextWrapMode::Truncate
+    } else {
+        egui::TextWrapMode::Wrap
+    }
+}
+
 fn radio(ui: &mut egui::Ui, on: bool, text: impl Into<egui::WidgetText>) -> egui::Response {
     let pal = *p();
     let text: egui::WidgetText = text.into();
@@ -3398,7 +3455,7 @@ fn radio(ui: &mut egui::Ui, on: bool, text: impl Into<egui::WidgetText>) -> egui
     let d = 16.0;
     let gap = 7.0;
     let wrap_w = (ui.available_width() - d - gap).max(10.0);
-    let galley = text.into_galley(ui, Some(egui::TextWrapMode::Truncate), wrap_w, egui::TextStyle::Body);
+    let galley = text.into_galley(ui, Some(choice_wrap(ui)), wrap_w, egui::TextStyle::Body);
     let size = vec2(d + gap + galley.size().x, galley.size().y.max(d).max(22.0));
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     if ui.is_rect_visible(rect) {
@@ -3430,7 +3487,7 @@ fn check(ui: &mut egui::Ui, on: &mut bool, text: impl Into<egui::WidgetText>) ->
     let gap = 7.0;
     // long labels are cut short rather than pushing the panel wider
     let wrap_w = (ui.available_width() - box_s - gap).max(10.0);
-    let galley = text.into_galley(ui, Some(egui::TextWrapMode::Truncate), wrap_w, egui::TextStyle::Body);
+    let galley = text.into_galley(ui, Some(choice_wrap(ui)), wrap_w, egui::TextStyle::Body);
     // on its own in a form row it's as tall as the row, so it lines up with
     // the row's label; in a row of other controls those centre it
     let min_h = if ui.layout().is_horizontal() { 22.0 } else { CHIP_H };
@@ -3785,6 +3842,61 @@ fn scroll_hints<R>(ui: &egui::Ui, out: &egui::scroll_area::ScrollAreaOutput<R>, 
 }
 
 /// A scroll area with any jump its hint arrows asked for (see `scroll_hints`).
+/// Goes up each time the kept copy of unsaved work is cleared (saved,
+/// closed, quit). A background autosave started before that finds it moved
+/// on and throws its copy away instead of bringing the old work back.
+static AUTOSAVE_EPOCH: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
+
+fn autosave_epoch() -> u64 {
+    *AUTOSAVE_EPOCH.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Put a finished autosave (`tmp`) in place, unless the kept copy was
+/// cleared since it started (`epoch`). True if it was kept.
+fn autosave_commit(epoch: u64, tmp: &std::path::Path, path: &std::path::Path, note: &std::path::Path, info: &str) -> bool {
+    let e = AUTOSAVE_EPOCH.lock().unwrap_or_else(|e| e.into_inner());
+    if *e != epoch {
+        let _ = std::fs::remove_file(tmp);
+        return false;
+    }
+    let ok = std::fs::rename(tmp, path).is_ok();
+    if ok {
+        let _ = std::fs::write(note, info);
+    }
+    drop(e);
+    ok
+}
+
+/// GIFKIT_AUDIT (testing): outline in red, and print, every widget in the
+/// settings panel that pokes past its right edge or is squeezed too thin.
+fn audit_overflow(ctx: &egui::Context, view: Rect, tool: &str) {
+    let bad: Vec<(Rect, bool)> = ctx.viewport(|v| {
+        v.prev_pass
+            .widgets
+            .layers()
+            .flat_map(|(_, w)| w.iter())
+            .filter(|w| w.rect.top() >= view.top() && w.rect.bottom() <= view.bottom() + 40.0 && w.rect.left() >= view.left() - 1.0 && w.rect.left() < view.right() && w.rect.width() < view.width() * 2.0)
+            .filter_map(|w| {
+                let over = w.rect.right() > view.right() + 0.5;
+                let thin = (w.sense.senses_click() || w.sense.senses_drag()) && w.rect.width() < w.rect.height() - 3.0 && w.rect.width() > 10.0 && w.rect.height() > 8.0;
+                (over || thin).then_some((w.rect, over))
+            })
+            .collect()
+    });
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Debug, egui::Id::unique("audit")));
+    painter.vline(view.right(), view.y_range(), Stroke::new(1.0, Color32::YELLOW));
+    for (r, over) in &bad {
+        painter.rect_stroke(*r, 0.0, Stroke::new(2.0, if *over { Color32::RED } else { Color32::from_rgb(255, 0, 255) }), egui::StrokeKind::Outside);
+    }
+    let n = ctx.cumulative_pass_nr();
+    if n % 30 == 0 {
+        for (r, over) in &bad {
+            eprintln!("AUDIT {tool} {} x={:.0}..{:.0} y={:.0} h={:.0} view_right={:.0}", if *over { "over" } else { "thin" }, r.left(), r.right(), r.top() - view.top(), r.height(), view.right());
+        }
+        eprintln!("AUDIT {tool} done {}", bad.len());
+    }
+}
+
 fn with_jump(ui: &egui::Ui, sa: egui::ScrollArea, key: &str) -> egui::ScrollArea {
     match ui.ctx().data_mut(|d| d.remove_temp::<f32>(egui::Id::unique(("scroll-jump", key)))) {
         Some(v) => sa.vertical_scroll_offset(v),
@@ -4353,7 +4465,6 @@ impl GifKitApp {
             style_open: false,
             style_clip: None,
             sel_group: None,
-            replace_image: None,
             alt_down: {
                 // the easing new keyframes start with, as last chosen
                 if let Some(e) = theme::get_setting("new_ease").and_then(|v| crate::timeline::Ease::ALL.into_iter().find(|e| e.label() == v)) {
@@ -4401,6 +4512,7 @@ impl GifKitApp {
             confirm: None,
             after_save: None,
             quitting: false,
+            close_after_job: false,
             tl_autokey: theme::get_setting("auto_key").map(|v| v != "0").unwrap_or(true),
             path_draw: false,
             path_pts: Vec::new(),
@@ -4570,7 +4682,12 @@ impl GifKitApp {
             let _ = tx.send(out);
             ctx2.request_repaint();
         });
-        self.job = Some(Job { label: label.to_string(), rx, progress, total: total.max(1) });
+        let basis = self.basis();
+        self.job = Some(Job { label: label.to_string(), rx, progress, total: total.max(1), basis });
+    }
+
+    fn basis(&self) -> Basis {
+        Basis { version: self.version, layers: self.stack.signature(), live: self.live_sig(), plan: self.stack.plan_signature() }
     }
 
     /// Run a structural operation on the base frames in the background, with undo.
@@ -4633,7 +4750,16 @@ impl GifKitApp {
             }
         };
         let label = job.label.clone();
+        let now_basis = self.basis();
+        let stale = !job.basis.same_picture(&now_basis);
+        let unsaved_since = job.basis != now_basis;
         self.job = None;
+        // a result worked out from frames or layers that have changed since
+        // would undo those changes: drop it and say so
+        if stale && matches!(res, JobOutput::Anim(Ok(_)) | JobOutput::Baked(Ok(_)) | JobOutput::Track(..) | JobOutput::LoopPoint(Some(_))) {
+            self.error(format!("{label} stopped: the GIF changed while it ran. Try again"));
+            return;
+        }
         match res {
             JobOutput::Anim(Ok(a)) => {
                 self.set_base_with_undo(a, None, &label);
@@ -4742,8 +4868,8 @@ impl GifKitApp {
                     self.error(format!("Can't reach the target – smallest is {} ({desc})", fmt_size(n)));
                 }
             }
-            JobOutput::Overlay(Ok(src)) => {
-                match self.replace_image.take().and_then(|id| self.stack.index_of(id)) {
+            JobOutput::Overlay(target, Ok(src)) => {
+                match target.and_then(|id| self.stack.index_of(id)) {
                     // a new picture for an image layer: everything else stays
                     Some(li) => {
                         let now = ctx.input(|i| i.time);
@@ -4769,7 +4895,7 @@ impl GifKitApp {
                     }
                 }
             }
-            JobOutput::Anim(Err(e)) | JobOutput::Baked(Err(e)) | JobOutput::Loaded(Err(e)) | JobOutput::Overlay(Err(e)) | JobOutput::Fit(Err(e)) | JobOutput::ProjectLoaded(Err(e)) | JobOutput::ProjectSaved(Err(e)) => self.error(format!("{label} failed: {e:#}")),
+            JobOutput::Anim(Err(e)) | JobOutput::Baked(Err(e)) | JobOutput::Loaded(Err(e)) | JobOutput::Overlay(_, Err(e)) | JobOutput::Fit(Err(e)) | JobOutput::ProjectLoaded(Err(e)) | JobOutput::ProjectSaved(Err(e)) => self.error(format!("{label} failed: {e:#}")),
             JobOutput::ProjectLoaded(Ok((pr, path))) => self.apply_project(pr, path),
             JobOutput::LoopPoint(None) => self.info("Too few frames to look for a loop"),
             JobOutput::Track(id, a, pos, centre) => {
@@ -4791,9 +4917,14 @@ impl GifKitApp {
                 self.info(format!("Best loop: frames {}–{} ({:.0}% off at the seam). In and out are set", a + 1, b, d * 100.0));
             }
             JobOutput::ProjectSaved(Ok(path)) => {
-                self.modified = false;
-                self.clear_autosave();
-                self.info(format!("Saved project {}", path.display()));
+                if unsaved_since {
+                    // edits made while it saved aren't in the file: still unsaved
+                    self.info(format!("Saved project {}. Changes made while saving aren't in it yet", path.display()));
+                } else {
+                    self.modified = false;
+                    self.clear_autosave();
+                    self.info(format!("Saved project {}", path.display()));
+                }
                 self.project_path = Some(path);
             }
         }
@@ -5029,6 +5160,10 @@ impl GifKitApp {
 
     /// Jump through history: positive = redo n steps, negative = undo.
     fn history_jump(&mut self, steps: i64) {
+        // a job's result is worked out from the current state
+        if self.busy() {
+            return;
+        }
         if steps < 0 {
             for _ in 0..(-steps) {
                 self.do_undo();
@@ -6257,7 +6392,7 @@ impl GifKitApp {
             Some(crate::paste::Pasted::Files(ps)) if !self.busy() => {
                 if self.base.is_some() {
                     if let Some(p) = ps.into_iter().next() {
-                        self.load_overlay(p, ctx);
+                        self.load_overlay(p, ctx, None);
                     }
                     return;
                 }
@@ -6278,7 +6413,7 @@ impl GifKitApp {
                         (Err(e), None) => Err(e),
                     };
                     if has_base {
-                        JobOutput::Overlay(a.map(|a| OverlaySource { name: "Pasted image".into(), path: None, delays: a.frames.iter().map(|f| f.delay_cs).collect(), frames: a.frames.iter().map(|f| (*f.image.get()).clone()).collect() }))
+                        JobOutput::Overlay(None, a.map(|a| OverlaySource { name: "Pasted image".into(), path: None, delays: a.frames.iter().map(|f| f.delay_cs).collect(), frames: a.frames.iter().map(|f| (*f.image.get()).clone()).collect() }))
                     } else {
                         JobOutput::Loaded(a.map(|a| (a, None, None)))
                     }
@@ -6316,7 +6451,7 @@ impl GifKitApp {
                 if self.base.is_some() {
                     // one job at a time: the first file goes in
                     if let Some(p) = pasted.into_iter().next() {
-                        self.load_overlay(p, ctx);
+                        self.load_overlay(p, ctx, None);
                     }
                     return;
                 }
@@ -6327,7 +6462,7 @@ impl GifKitApp {
             return;
         }
         if self.base.is_some() && self.tool == Tool::AddImage {
-            self.load_overlay(dropped[0].clone(), ctx);
+            self.load_overlay(dropped[0].clone(), ctx, None);
         } else if self.base.is_some() && self.tool == Tool::Frames {
             let mut ps = dropped;
             ps.sort();
@@ -6345,9 +6480,10 @@ impl GifKitApp {
         }
     }
 
-    fn load_overlay(&mut self, p: PathBuf, ctx: &egui::Context) {
+    /// Load a picture for a new image layer, or (`replace`) to swap into that one.
+    fn load_overlay(&mut self, p: PathBuf, ctx: &egui::Context, replace: Option<u64>) {
         self.spawn(ctx, "Load overlay", 1, move |_| {
-            JobOutput::Overlay(io::load_animation(&p).map(|a| OverlaySource {
+            JobOutput::Overlay(replace, io::load_animation(&p).map(|a| OverlaySource {
                 name: p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
                 path: Some(p.clone()),
                 delays: a.frames.iter().map(|f| f.delay_cs).collect(),
@@ -7926,7 +8062,7 @@ impl eframe::App for GifKitApp {
         if self.base.is_some() {
             egui::Panel::right("inspector")
                 .resizable(true)
-                .default_size(360.0)
+                .default_size(std::env::var("GIFKIT_INSPECTOR_W").ok().and_then(|v| v.parse().ok()).unwrap_or(360.0))
                 .size_range(300.0..=(ctx.content_rect().width() - rail_w - 440.0).clamp(300.0, 640.0))
                 .frame(egui::Frame::new().fill(pal.window))
                 .show(ui, |ui| {
@@ -7996,7 +8132,14 @@ impl eframe::App for GifKitApp {
                         }
                         ui.add_space(8.0);
                         let q = self.panel_find.trim().to_lowercase();
-                        let out = with_jump(ui, egui::ScrollArea::vertical().auto_shrink([false, false]), "tool-panel").show(ui, |ui| {
+                        if std::env::var("GIFKIT_AUDIT").is_ok() {
+                            set_all_groups(ui.ctx(), true);
+                        }
+                        let mut sa = egui::ScrollArea::vertical().auto_shrink([false, false]);
+                        if std::env::var("GIFKIT_AUDIT").is_ok() {
+                            sa = sa.scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible);
+                        }
+                        let out = with_jump(ui, sa, "tool-panel").show(ui, |ui| {
                             FIND.with(|f| *f.borrow_mut() = Find { q: q.clone(), ..Default::default() });
                             if simple && !self.tool.simple() {
                                 self.simple_elsewhere(ui);
@@ -8013,6 +8156,9 @@ impl eframe::App for GifKitApp {
                             ui.add_space(8.0);
                         });
                         scroll_hints(ui, &out, pal.window, "tool-panel");
+                        if std::env::var("GIFKIT_AUDIT").is_ok() {
+                            audit_overflow(ui.ctx(), out.inner_rect, self.tool.label());
+                        }
                     });
                 });
         }
@@ -9048,10 +9194,20 @@ impl GifKitApp {
 
     /// Do what was waiting on the unsaved-changes question.
     fn run_pending(&mut self, ctx: &egui::Context, what: Pending) {
-        self.modified = false;
+        // a job's result would land in the next document, and an open can't
+        // start while it runs: the changes stay, and still count as unsaved
+        if self.busy() && matches!(what, Pending::New | Pending::Open(_) | Pending::Sequence(_)) {
+            let label = self.job.as_ref().map(|j| j.label.clone()).unwrap_or_default();
+            self.error(format!("Wait for {label} to finish first"));
+            return;
+        }
         match what {
-            Pending::New => self.close_document(),
+            Pending::New => {
+                self.modified = false;
+                self.close_document();
+            }
             Pending::Quit => {
+                self.modified = false;
                 self.quitting = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
@@ -9060,6 +9216,7 @@ impl GifKitApp {
                 let file = self.project_path.clone().or_else(|| self.path.clone());
                 match crate::update::relaunch(&target, file.as_deref()) {
                     Ok(()) => {
+                        self.modified = false;
                         self.clear_autosave();
                         self.quitting = true;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -9067,14 +9224,41 @@ impl GifKitApp {
                     Err(e) => self.error(format!("Couldn't restart: {e}. Close GIFkit and start it again")),
                 }
             }
-            Pending::Open(p) => self.open_path_now(p, ctx),
-            Pending::Sequence(ps) => self.open_sequence(ps, ctx),
+            // the changes are let go once the open is under way: a video
+            // waits for ffmpeg to be set up or for its import settings, and
+            // either can be cancelled
+            Pending::Open(p) => {
+                self.open_path_now(p, ctx);
+                if self.busy() {
+                    self.modified = false;
+                }
+            }
+            Pending::Sequence(ps) => {
+                self.open_sequence(ps, ctx);
+                if self.busy() {
+                    self.modified = false;
+                }
+            }
         }
     }
 
     /// The window closing, and the save-first question KDE apps ask.
     fn guard_close(&mut self, ctx: &egui::Context) {
-        if ctx.input(|i| i.viewport().close_requested()) && self.modified && self.base.is_some() && !self.quitting {
+        let asked = ctx.input(|i| i.viewport().close_requested());
+        // a save or export half done would leave a broken file or none:
+        // close once it's finished, unless asked again
+        if asked && self.busy() && !self.close_after_job {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.close_after_job = true;
+            let label = self.job.as_ref().map(|j| j.label.clone()).unwrap_or_default();
+            self.info(format!("Closing when {label} finishes. Close again to stop it"));
+            return;
+        }
+        if self.close_after_job && !self.busy() {
+            self.close_after_job = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if asked && self.modified && self.base.is_some() && !self.quitting {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.confirm = Some(Pending::Quit);
         }
@@ -10874,7 +11058,7 @@ impl GifKitApp {
             Some(_) => {
                 self.open_tool(Tool::AddImage);
                 if let Some(path) = rfd::FileDialog::new().add_filter("Images", &["png", "gif", "jpg", "jpeg", "webp", "bmp"]).pick_file() {
-                    self.load_overlay(path, ctx);
+                    self.load_overlay(path, ctx, None);
                 }
             }
             None => {}
@@ -12002,7 +12186,7 @@ impl GifKitApp {
                 };
                 let ext = self.export_ext();
                 if let Some(path) = self.save_path(&self.export_fmt.label().to_string(), &[ext]) {
-                    let r = std::fs::write(&path, &*bytes).map(|_| format!("Saved {} ({})", path.display(), fmt_size(bytes.len() as u64))).map_err(anyhow::Error::from);
+                    let r = io::write_atomic(&path, &*bytes).map(|_| format!("Saved {} ({})", path.display(), fmt_size(bytes.len() as u64))).map_err(anyhow::Error::from);
                     self.saved(r);
                 }
                 return;
@@ -12012,7 +12196,7 @@ impl GifKitApp {
             ExportFormat::Gif if self.untouched_gif().is_some() => {
                 let src = self.untouched_gif().unwrap();
                 if let Some(path) = self.save_path("GIF", &["gif"]) {
-                    let r = std::fs::read(&src).map(|b| if noai { crate::encode::tag_gif(b) } else { b }).and_then(|b| std::fs::write(&path, &b).map(|_| b.len())).map(|n| format!("Saved {} ({}, unchanged)", path.display(), fmt_size(n as u64))).map_err(anyhow::Error::from);
+                    let r = std::fs::read(&src).map(|b| if noai { crate::encode::tag_gif(b) } else { b }).and_then(|b| io::write_atomic(&path, &b).map(|_| b.len())).map(|n| format!("Saved {} ({}, unchanged)", path.display(), fmt_size(n as u64))).map_err(anyhow::Error::from);
                     self.saved(r);
                 }
             }
@@ -12028,7 +12212,7 @@ impl GifKitApp {
                     self.run_export(ctx, "Save WebP", move |a, _| {
                         let b = io::encode_webp(a, &o)?;
                         let b = if noai { crate::noai::tag_webp(b) } else { b };
-                        std::fs::write(&path, &b)?;
+                        io::write_atomic(&path, &b)?;
                         Ok(format!("Saved {} ({})", path.display(), fmt_size(b.len() as u64)))
                     });
                 }
@@ -12039,7 +12223,7 @@ impl GifKitApp {
                     self.run_export(ctx, "Save AVIF", move |a, _| {
                         let b = io::encode_avif(a, q)?;
                         let b = if noai { crate::noai::tag_avif(b) } else { b };
-                        std::fs::write(&path, &b)?;
+                        io::write_atomic(&path, &b)?;
                         Ok(format!("Saved {} ({}){}", path.display(), fmt_size(b.len() as u64), crate::gpu::last_used_note()))
                     });
                 }
@@ -12196,8 +12380,19 @@ impl GifKitApp {
     /// so a crash or a power cut loses little. A normal exit removes it.
     fn manage_autosave(&mut self, now: f64) {
         if let Some(rx) = &self.autosave_job {
-            if rx.try_recv().is_ok() {
-                self.autosave_job = None;
+            match rx.try_recv() {
+                Ok(ok) => {
+                    self.autosave_job = None;
+                    // it failed (disk full, say): try again next time round
+                    if !ok {
+                        self.autosave_sig = 0;
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.autosave_job = None;
+                    self.autosave_sig = 0;
+                }
+                Err(_) => {}
             }
             return;
         }
@@ -12217,13 +12412,11 @@ impl GifKitApp {
         let (base, original) = (self.base.clone().unwrap(), self.original.clone());
         let info = serde_json::json!({ "project": self.project_path, "source": self.path, "saved": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) });
         let (tx, rx) = channel();
+        let epoch = autosave_epoch();
         std::thread::spawn(move || {
             stack::lower_thread_priority();
             let tmp = path.with_extension("gifkit.part");
-            let ok = stack::bg_pool().install(|| crate::project::save(&tmp, file, &base, original.as_ref(), &overlays, &watermarks, None)).is_ok() && std::fs::rename(&tmp, &path).is_ok();
-            if ok {
-                let _ = std::fs::write(&note, info.to_string());
-            }
+            let ok = stack::bg_pool().install(|| crate::project::save(&tmp, file, &base, original.as_ref(), &overlays, &watermarks, None)).is_ok() && autosave_commit(epoch, &tmp, &path, &note, &info.to_string());
             let _ = tx.send(ok);
         });
         self.autosave_job = Some(rx);
@@ -12231,10 +12424,14 @@ impl GifKitApp {
 
     /// The work is saved, closed or discarded: nothing to restore.
     fn clear_autosave(&mut self) {
+        // under the lock, so a save finishing now can't put it back
+        let mut e = AUTOSAVE_EPOCH.lock().unwrap_or_else(|e| e.into_inner());
+        *e += 1;
         if let Some((a, b)) = Self::autosave_paths() {
             let _ = std::fs::remove_file(a);
             let _ = std::fs::remove_file(b);
         }
+        drop(e);
         self.autosave_sig = 0;
     }
 
@@ -14510,7 +14707,7 @@ impl GifKitApp {
             } else {
                 tr.rs_pct = 0.0;
                 form_row(ui, "Size", |ui| {
-                    even_grid(ui, 2, 0.0, |ui, i, size| {
+                    even_grid(ui, 2, SPIN_PAIR_W, |ui, i, size| {
                         let v = if i == 0 { &mut tr.rs_w } else { &mut tr.rs_h };
                         spin(ui, size, v, 1.0, |d| d.range(0..=16384).prefix(if i == 0 { "W  " } else { "H  " }).suffix(" px")).on_hover_text("Leave one at 0 to keep the aspect ratio");
                     })
@@ -14542,17 +14739,17 @@ impl GifKitApp {
             let names = ["Top", "Bottom", "Left", "Right"];
             let idx = [0usize, 2, 3, 1];
             form_row(ui, "Add space", |ui| {
-                even_grid(ui, 2, 0.0, |ui, i, size| {
+                even_grid(ui, 2, SPIN_NAMED_W, |ui, i, size| {
                     let v = &mut tr.pad[idx[i]];
                     spin(ui, size, v, 1.0, |d| d.range(0..=8192).prefix(format!("{}  ", names[i])).suffix(" px"));
                 });
-                even_grid(ui, 2, 0.0, |ui, i, size| {
+                even_grid(ui, 2, SPIN_NAMED_W, |ui, i, size| {
                     let v = &mut tr.pad[idx[i + 2]];
                     spin(ui, size, v, 1.0, |d| d.range(0..=8192).prefix(format!("{}  ", names[i + 2])).suffix(" px"));
                 });
             });
             form_row(ui, "Fill", |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if radio(ui, !tr.pad_transparent, "Colour").clicked() {
                         tr.pad_transparent = false;
                     }
@@ -14883,7 +15080,7 @@ impl GifKitApp {
                 });
                 tr.cut_end = if end >= n { 0 } else { end };
                 form_row(ui, "", |ui| {
-                    even_grid(ui, 2, 0.0, |ui, i, size| {
+                    even_grid(ui, 2, label_w(ui, &["Start Here", "End Here"]), |ui, i, size| {
                         let r = ui.add_sized(size, egui::Button::new(if i == 0 { "Start Here" } else { "End Here" })).on_hover_text("Use the current frame");
                         if r.clicked() {
                             if i == 0 {
@@ -14999,7 +15196,8 @@ impl GifKitApp {
                     }
                 });
                 form_row(ui, "", |ui| {
-                    even_grid(ui, 2, 0.0, |ui, i, size| {
+                    let min_w = label_w(ui, &["Find Settings", "Reset"]);
+                    even_grid(ui, 2, min_w, |ui, i, size| {
                         if i == 0 {
                             find = ui.add_enabled_ui(idle, |ui| ui.add_sized(size, egui::Button::new("Find Settings").stroke(Stroke::new(1.0, p().highlight)))).inner.on_hover_text("Best quality under the limit. Shrinks only if it must").clicked();
                         } else {
@@ -15289,7 +15487,8 @@ impl GifKitApp {
         });
         form_row(ui, "", |ui| {
             const TURNS: [(&str, f32); 4] = [("−90°", -90.0), ("0°", 0.0), ("90°", 90.0), ("180°", 180.0)];
-            even_grid(ui, 4, 0.0, |ui, i, size| {
+            let min_w = label_w(ui, &TURNS.map(|t| t.0));
+            even_grid(ui, 4, min_w, |ui, i, size| {
                 if ui.add_sized(size, sel_btn(egui::Button::new(TURNS[i].0), *angle == TURNS[i].1)).clicked() {
                     *angle = TURNS[i].1;
                 }
@@ -15620,17 +15819,7 @@ impl GifKitApp {
             ui.add(egui::TextEdit::multiline(&mut a.text).id_salt("text_body").desired_rows(2).desired_width(f32::INFINITY));
         });
         group(ui, "Typing", |ui| {
-            form_row(ui, "Reveal", |ui| {
-                ui.horizontal(|ui| {
-                    for (r, label) in [(text::Reveal::None, "All at once"), (text::Reveal::Letters, "Letters"), (text::Reveal::Words, "Words")] {
-                        if radio(ui, a.reveal == r, label).clicked() {
-                            a.reveal = r;
-                        }
-                    }
-                })
-                .response
-                .on_hover_text("Types the text in letter by letter or word by word")
-            });
+            form_row(ui, "Reveal", |ui| seg_row(ui, &mut a.reveal, &[(text::Reveal::None, "All at once"), (text::Reveal::Letters, "Letters"), (text::Reveal::Words, "Words")]).on_hover_text("Types the text in letter by letter or word by word"));
             ui.add_enabled_ui(a.reveal != text::Reveal::None, |ui| {
                 slider_row(ui, "Over", soft_slider(&mut a.reveal_secs, 0.2..=10.0, "").suffix(" s").max_decimals(1)).on_hover_text("How long typing it all takes");
             });
@@ -15828,7 +16017,7 @@ impl GifKitApp {
     fn ui_add_image(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let sel = self.layer_chooser(ui, Kind::Overlay, "Add New Image Layer…", |s| {
             if let Some(path) = rfd::FileDialog::new().add_filter("Images", &["png", "gif", "jpg", "jpeg", "webp", "bmp"]).pick_file() {
-                s.load_overlay(path, ctx);
+                s.load_overlay(path, ctx, None);
             }
         });
         let (aw, ah) = self.dims();
@@ -15870,7 +16059,7 @@ impl GifKitApp {
                 Self::box_rows(ui, &mut pl.x, &mut pl.y, &mut pl.w, &mut pl.h, 16384, ah);
                 Self::angle_row(ui, &mut pl.angle);
                 form_row(ui, "Fit", |ui| {
-                    even_grid(ui, 3, 0.0, |ui, i, size| {
+                    even_grid(ui, 3, label_w(ui, &["Native", "Centre", "Fill"]), |ui, i, size| {
                         let (label, tip) = [("Native", "Original image size"), ("Centre", "Centre on the frame"), ("Fill", "Cover the whole frame")][i];
                         if ui.add_sized(size, egui::Button::new(label)).on_hover_text(tip).clicked() {
                             match i {
@@ -15927,8 +16116,8 @@ impl GifKitApp {
         if replace_pick {
             if let Some(li) = sel {
                 if let Some(path) = rfd::FileDialog::new().add_filter("Images", &["png", "gif", "jpg", "jpeg", "webp", "bmp"]).pick_file() {
-                    self.replace_image = Some(self.stack.layers[li].id);
-                    self.load_overlay(path, ctx);
+                    let id = self.stack.layers[li].id;
+                    self.load_overlay(path, ctx, Some(id));
                 }
             }
         }
@@ -16610,7 +16799,7 @@ impl GifKitApp {
             group(ui, "Strokes", |ui| {
                 form_row(ui, "On layer", |ui| cell(ui, vec2(ui.available_width(), CHIP_H), |ui| hint(ui, &format!("{count} stroke{}", if count == 1 { "" } else { "s" }))));
                 form_row(ui, "", |ui| {
-                    even_grid(ui, 2, 0.0, |ui, i, size| {
+                    even_grid(ui, 2, label_w(ui, &["Remove Last", "Clear All"]), |ui, i, size| {
                         let b = egui::Button::new(if i == 0 { "Remove Last" } else { "Clear All" }).truncate();
                         let r = ui.add_enabled_ui(count > 0, |ui| ui.add_sized(size, b)).inner;
                         if r.clicked() {
@@ -16660,7 +16849,7 @@ impl GifKitApp {
                 check(ui, &mut s.per_frame, "Vary every frame").on_hover_text("Stronger protection but much larger GIFs");
             });
             form_row(ui, "Seed", |ui| {
-                even_grid(ui, 2, 0.0, |ui, i, size| {
+                even_grid(ui, 2, label_w(ui, &["Randomise", "Randomise"]), |ui, i, size| {
                     if i == 0 {
                         spin(ui, size, &mut s.seed, 1.0, |d| d);
                     } else if ui.add_sized(size, egui::Button::new("Randomise")).clicked() {
@@ -17096,12 +17285,16 @@ fn effects_ui(ui: &mut egui::Ui, fx: &mut EffectSettings, _tr: &mut Transform, c
         form_row(ui, "Remove", |ui| toggle_grid(ui, 0.0, &mut [(&mut fx.rc_white, "White", ""), (&mut fx.rc_black, "Black", ""), (&mut fx.rc_custom, "Colour", "")]));
         ui.add_enabled_ui(fx.rc_custom, |ui| {
             form_row(ui, "Colour", |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     colour_btn(ui, &mut fx.rc_color);
                     if let Some(c) = corner {
                         if ui.button("From Corner").on_hover_text("The top-left corner's colour").clicked() {
                             fx.rc_color = c;
                         }
+                    }
+                    // the hex code needs room for "#rrggbb": too narrow, it goes on the next line
+                    if ui.available_width() < 80.0 {
+                        ui.end_row();
                     }
                     let mut hex = format!("#{:02x}{:02x}{:02x}", fx.rc_color[0], fx.rc_color[1], fx.rc_color[2]);
                     if ui.add(egui::TextEdit::singleline(&mut hex).desired_width(ui.available_width())).changed() {

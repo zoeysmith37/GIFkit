@@ -239,7 +239,7 @@ impl BatchJob {
             ExportFormat::Avif if self.noai => crate::noai::tag_avif(data),
             _ => data,
         };
-        std::fs::write(&path, &data)?;
+        crate::io::write_atomic(&path, &data)?;
         Ok((path, data.len() as u64, reached))
     }
 }

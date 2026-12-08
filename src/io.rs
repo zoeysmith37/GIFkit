@@ -509,9 +509,29 @@ pub fn fit_onto_canvas(img: &RgbaImage, w: u32, h: u32) -> RgbaImage {
     out
 }
 
+/// Write a whole file, or leave what was there: the bytes go to a file
+/// beside it first and take its place only once they're all down, so a full
+/// disk or a crash part way never leaves half a GIF over a good one.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = path.with_file_name(format!(".{name}.{}.part", std::process::id()));
+    let r = (|| {
+        use std::io::Write;
+        let mut f = File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    })();
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r
+}
+
 pub fn save_gif(anim: &Animation, opt: &GifOptions, path: &Path, progress: Option<&std::sync::atomic::AtomicUsize>) -> Result<u64> {
     let bytes = encode_gif(anim, opt, progress)?;
-    std::fs::write(path, &bytes)?;
+    write_atomic(path, &bytes)?;
     Ok(bytes.len() as u64)
 }
 
@@ -538,7 +558,7 @@ pub fn encode_apng(anim: &Animation, noai: bool) -> Result<Vec<u8>> {
 
 pub fn save_apng(anim: &Animation, path: &Path, noai: bool) -> Result<u64> {
     let b = encode_apng(anim, noai)?;
-    std::fs::write(path, &b)?;
+    write_atomic(path, &b)?;
     Ok(b.len() as u64)
 }
 
