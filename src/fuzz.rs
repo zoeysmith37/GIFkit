@@ -280,6 +280,9 @@ fn case(seed: u64, stage: &Mutex<&'static str>) -> String {
         for v in &mut t.pad {
             *v = (*v).min(300);
         }
+        for v in &mut t.crop_grow {
+            *v = (*v).min(300);
+        }
     }
     if r.chance(0.2) {
         let n = r.pick(&[0usize, 1, 2]);
@@ -854,6 +857,7 @@ fn gpu_matches_cpu() {
         ("flip + 90", t(&|t| (t.rot_on, t.flip_h, t.rot) = (true, true, 90)), vec![], vec![]),
         ("turn 30 bg", t(&|t| (t.rot_on, t.rot_any, t.rot_deg, t.rot_expand, t.rot_bg_transparent) = (true, true, 30.0, true, false)), vec![], vec![]),
         ("pad", t(&|t| (t.pad_on, t.pad, t.pad_transparent) = (true, [10, 0, 20, 5], false)), vec![], vec![]),
+        ("crop past edges", t(&|t| (t.crop_on, t.crop, t.crop_grow) = (true, [0, 0, 160, 120], [8, 4, 12, 6])), vec![], vec![]),
     ];
     let text = crate::text::Annotation { text: "Hello GPU".into(), size: 28.0, x: 10, y: 20, color: [255, 255, 0, 255], border: crate::text::Border::Light, ..Default::default() };
     let shape = crate::shapes::ShapeSettings { x: 60, y: 30, w: 60, h: 40, angle: 20.0, ..Default::default() };

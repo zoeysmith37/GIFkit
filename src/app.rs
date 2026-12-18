@@ -1331,6 +1331,13 @@ pub struct GifKitApp {
     quitting: bool,
     /// the window was closed while a job ran: close once it's done
     close_after_job: bool,
+    /// the crop may reach past the frame's edges (setting "crop_grow")
+    crop_grow_ok: bool,
+    /// the room the next viewport fits (half size, image px); taken by it
+    fit_room: Option<Vec2>,
+    crop_room_held: Option<Vec2>,
+    /// where the picture sits when Canvas Size makes it bigger: column, row (0..=2)
+    canvas_anchor: (u8, u8),
     /// changing a motion value at a frame without a keyframe adds one
     tl_autokey: bool,
     /// Draw Path: a drag on the preview becomes the selected layer's motion
@@ -1715,7 +1722,7 @@ fn describe_edit(os: &Stack, og: &GifOptions, ns: &Stack, ng: &GifOptions) -> St
         if (a.reverse, a.boomerang, a.set_loop, a.loop_count) != (b.reverse, b.boomerang, b.set_loop, b.loop_count) {
             t.push("Reverse / loop");
         }
-        if (a.crop_on, a.crop) != (b.crop_on, b.crop) {
+        if (a.crop_on, a.crop, a.crop_grow, a.crop_fill_transparent, a.crop_fill) != (b.crop_on, b.crop, b.crop_grow, b.crop_fill_transparent, b.crop_fill) {
             t.push("Crop");
         }
         if (a.resize_on, a.rs_w, a.rs_h, a.rs_pct.to_bits(), a.rs_mode, a.rs_filter) != (b.resize_on, b.rs_w, b.rs_h, b.rs_pct.to_bits(), b.rs_mode, b.rs_filter) {
@@ -4513,6 +4520,10 @@ impl GifKitApp {
             after_save: None,
             quitting: false,
             close_after_job: false,
+            crop_grow_ok: theme::get_setting("crop_grow").as_deref() != Some("0"),
+            fit_room: None,
+            crop_room_held: None,
+            canvas_anchor: (1, 1),
             tl_autokey: theme::get_setting("auto_key").map(|v| v != "0").unwrap_or(true),
             path_draw: false,
             path_pts: Vec::new(),
@@ -6129,6 +6140,7 @@ impl GifKitApp {
         let t = &mut self.stack.transform;
         if reset_tools || t.crop[2] == 0 || !t.crop_on {
             t.crop = [(w as f32 * 0.1) as u32, (h as f32 * 0.1) as u32, (w as f32 * 0.8) as u32, (h as f32 * 0.8) as u32];
+            t.crop_grow = [0; 4];
         }
         if reset_tools && !t.cut_on {
             t.cut_start = 1;
@@ -7080,6 +7092,28 @@ impl GifKitApp {
 
     /// Frame `i` with effects and layers but without crop / resize / rotate,
     /// so the crop tool can show the whole frame (outside the crop dimmed).
+    /// Half the size the crop view fits (image px, around the frame's centre):
+    /// the frame and the crop, with room to drag the crop out further when it
+    /// may reach past the edges. Held still while a drag is under way.
+    fn crop_room(&mut self, w: f32, h: f32) -> Vec2 {
+        if self.drag.is_some() {
+            if let Some(r) = self.crop_room_held {
+                return r;
+            }
+        }
+        let half = vec2(w, h) / 2.0;
+        let mut room = half;
+        if self.crop_grow_ok {
+            room = half * 1.3;
+            if let Some([x, y, cw, ch]) = self.stack.transform.crop_area() {
+                let (x0, y0, x1, y1) = (x as f32 - half.x, y as f32 - half.y, (x + cw) as f32 - half.x, (y + ch) as f32 - half.y);
+                room = room.max(vec2(x0.abs().max(x1.abs()), y0.abs().max(y1.abs())) * 1.12);
+            }
+        }
+        self.crop_room_held = Some(room);
+        room
+    }
+
     fn crop_texture(&mut self, ctx: &egui::Context, i: usize) -> Option<TextureHandle> {
         let base = self.base.as_ref()?;
         let mut st = self.stack.clone();
@@ -11619,7 +11653,8 @@ impl GifKitApp {
             v.push((Tool::Reverse, format!("Playback · {}", p.join(", ")), t.play_on));
         }
         if shown(Tool::Crop) {
-            v.push((Tool::Crop, format!("Crop · {}×{}", t.crop[2], t.crop[3]), t.crop_on));
+            let [_, _, cw, ch] = t.crop_area().unwrap_or([0, 0, t.crop[2] as i64, t.crop[3] as i64]);
+            v.push((Tool::Crop, format!("Crop · {cw}×{ch}"), t.crop_on));
         }
         if shown(Tool::Resize) {
             let what = if t.rs_pct > 0.0 {
@@ -12822,7 +12857,9 @@ impl GifKitApp {
     #[allow(clippy::too_many_arguments)]
     fn viewport(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, vi: usize, rect: Rect, tex: Option<Tex>, img_size: Vec2, label: Option<(String, Color32)>, badge: Option<String>, busy: bool) -> (egui::Response, Mapper) {
         let pal = *p();
-        let fit = ((rect.width() - 24.0) / img_size.x).min((rect.height() - 24.0) / img_size.y).clamp(0.02, 64.0);
+        // fit the picture, or (cropping) the room around it the crop can reach into
+        let room = self.fit_room.take().unwrap_or(img_size / 2.0).max(img_size / 2.0);
+        let fit = ((rect.width() - 24.0) / (room.x * 2.0)).min((rect.height() - 24.0) / (room.y * 2.0)).clamp(0.02, 64.0);
         self.views[vi].fit = fit;
         let scale = self.views[vi].zoom.unwrap_or(fit);
         let center = rect.center() + self.views[vi].pan;
@@ -13112,6 +13149,7 @@ impl GifKitApp {
                     let s = self.plan.get(self.cur).map(|f| f.src).unwrap_or(0);
                     let (w, h) = self.dims();
                     let live = if self.crop_live { self.crop_texture(ctx, self.cur) } else { None };
+                    self.fit_room = Some(self.crop_room(w as f32, h as f32));
                     (live.or_else(|| self.base_texture(ctx, s)).map(Tex::from), vec2(w as f32, h as f32))
                 } else {
                     // laid out at full size whatever size the preview was made at
@@ -13134,6 +13172,9 @@ impl GifKitApp {
                     (vec2(o.width() as f32, o.height() as f32), (o.width(), o.height()) == self.dims())
                 };
                 let tex = self.orig_texture(ctx, i).map(Tex::from);
+                if same && self.tool == Tool::Crop {
+                    self.fit_room = Some(self.crop_room(size.x, size.y));
+                }
                 let on = self.original.as_ref().map(|o| o.len()).unwrap_or(0);
                 self.onion_paint = self.onion_of(i, on, |me, j| me.orig_texture(ctx, j).map(Tex::from));
                 let (resp, m) = self.viewport(ui, ctx, vi, rect, tex, size, None, None, false);
@@ -13538,12 +13579,24 @@ impl GifKitApp {
                 return;
             }
             let ratio = self.base.as_ref().and_then(|a| self.crop_lock.ratio(a.width(), a.height()));
-            let mut r = self.stack.transform.crop.map(|v| v as f32);
-            rect_tool(&mut self.drag, started, dragged, stopped, resp, &m, &mut r, bounds, ratio, true);
-            let nr = r.map(|v| v.round().max(0.0) as u32);
-            if nr != self.stack.transform.crop {
-                self.stack.transform.crop = nr;
-                self.stack.transform.crop_on = true;
+            let (fw, fh) = bounds;
+            let t = &self.stack.transform;
+            let mut r = match t.crop_area() {
+                Some(a) => a.map(|v| v as f32),
+                None => t.crop.map(|v| v as f32),
+            };
+            // past the frame's edges, as far as a crop may reach
+            let area = if self.crop_grow_ok { crop_reach(fw, fh) } else { Rect::from_min_size(Pos2::ZERO, vec2(fw, fh)) };
+            let r0 = r;
+            rect_tool(&mut self.drag, started, dragged, stopped, resp, &m, &mut r, area, ratio, true);
+            if dragged && r != r0 && self.crop_grow_ok && ratio.is_none() {
+                // an edge let go near the frame's sits on it: no stray pixel of canvas
+                snap_crop_edges(&mut r, self.drag, fw, fh, 7.0 / m.scale.max(1e-3));
+            }
+            if r != r0 {
+                let t = &mut self.stack.transform;
+                t.set_crop_area(r.map(|v| v.round() as i64), fw as u32, fh as u32);
+                t.crop_on = true;
             }
             let sr = m.rect_to_screen(r[0], r[1], r[2], r[3]);
             if !show {
@@ -13552,10 +13605,28 @@ impl GifKitApp {
             if self.stack.transform.crop_on {
                 let full = m.rect;
                 let dim = Color32::from_black_alpha(150);
-                painter.rect_filled(Rect::from_min_max(full.min, pos2(full.max.x, sr.min.y)), 0.0, dim);
-                painter.rect_filled(Rect::from_min_max(pos2(full.min.x, sr.max.y), full.max), 0.0, dim);
-                painter.rect_filled(Rect::from_min_max(pos2(full.min.x, sr.min.y), pos2(sr.min.x, sr.max.y)), 0.0, dim);
-                painter.rect_filled(Rect::from_min_max(pos2(sr.max.x, sr.min.y), pos2(full.max.x, sr.max.y)), 0.0, dim);
+                // outside the crop, inside the frame
+                let keep = sr.intersect(full);
+                if keep.is_positive() {
+                    painter.rect_filled(Rect::from_min_max(full.min, pos2(full.max.x, keep.min.y)), 0.0, dim);
+                    painter.rect_filled(Rect::from_min_max(pos2(full.min.x, keep.max.y), full.max), 0.0, dim);
+                    painter.rect_filled(Rect::from_min_max(pos2(full.min.x, keep.min.y), pos2(keep.min.x, keep.max.y)), 0.0, dim);
+                    painter.rect_filled(Rect::from_min_max(pos2(keep.max.x, keep.min.y), pos2(full.max.x, keep.max.y)), 0.0, dim);
+                }
+                // the new canvas past the frame, as it will be filled
+                if self.stack.transform.crop_grows() {
+                    let t = &self.stack.transform;
+                    let fill = (!t.crop_fill_transparent).then(|| Color32::from_rgb(t.crop_fill[0], t.crop_fill[1], t.crop_fill[2]));
+                    for piece in rect_minus(sr, full) {
+                        match fill {
+                            Some(c) => {
+                                painter.rect_filled(piece, 0.0, c);
+                            }
+                            None => self.paint_backdrop(&painter, ui.ctx(), piece, sr),
+                        }
+                    }
+                    painter.rect_stroke(full, 0.0, Stroke::new(1.0, Color32::from_white_alpha(90)), egui::StrokeKind::Middle);
+                }
             }
             draw_sel(&painter, sr, pal.highlight);
             return;
@@ -14664,7 +14735,10 @@ impl GifKitApp {
         let (bw, bh) = self.dims();
         let tr = &mut self.stack.transform;
         let _defaults = spin::Defaults::new(&*tr, &Transform::default());
-        let (w, h) = if tr.crop_on && tr.crop[2] > 0 { (tr.crop[2], tr.crop[3]) } else { (bw, bh) };
+        let (w, h) = match tr.crop_area() {
+            Some([_, _, cw, ch]) => (cw as u32, ch as u32),
+            None => (bw, bh),
+        };
         let before = (tr.rs_w, tr.rs_h, tr.rs_pct.to_bits(), tr.rs_mode, tr.rs_filter);
         // follow the stored settings (undo, presets)
         if tr.rs_pct == 0.0 && (tr.rs_w > 0 || tr.rs_h > 0) {
@@ -14734,8 +14808,33 @@ impl GifKitApp {
         if before != (tr.rs_w, tr.rs_h, tr.rs_pct.to_bits(), tr.rs_mode, tr.rs_filter) {
             tr.resize_on = true;
         }
+        // the picture's size before any space is added: after crop, resize and turns
+        let (iw, ih) = {
+            let mut t2 = tr.clone();
+            t2.pad_on = false;
+            let g = t2.geo_map(bw, bh);
+            (g.w.round().max(1.0) as u32, g.h.round().max(1.0) as u32)
+        };
+        let anchor = &mut self.canvas_anchor;
         // more room around the picture, for captions or a bigger frame
         group(ui, "Canvas", |ui| {
+            // Photoshop's Canvas Size: a new size, and where the picture sits on it
+            let [t, r, b, l] = tr.pad;
+            let mut size = [iw + l + r, ih + t + b];
+            let size0 = size;
+            let max = stack::MAX_SIDE;
+            form_row(ui, "Canvas size", |ui| {
+                even_grid(ui, 2, SPIN_PAIR_W, |ui, i, sz| {
+                    let least = if i == 0 { iw } else { ih };
+                    spin(ui, sz, &mut size[i], 1.0, |d| d.range(least..=max.max(least)).prefix(if i == 0 { "W  " } else { "H  " }).suffix(" px"))
+                        .on_hover_text("A bigger canvas, with the picture where the anchor says. To make it smaller, crop");
+                })
+            });
+            let anchor0 = *anchor;
+            form_row(ui, "Anchor", |ui| anchor_grid(ui, anchor));
+            if size != size0 || *anchor != anchor0 {
+                tr.pad = canvas_pad((iw, ih), size, *anchor);
+            }
             let names = ["Top", "Bottom", "Left", "Right"];
             let idx = [0usize, 2, 3, 1];
             form_row(ui, "Add space", |ui| {
@@ -14784,45 +14883,91 @@ impl GifKitApp {
         group(ui, "Show", |ui| {
             form_row(ui, "Preview", |ui| seg_row(ui, &mut self.crop_live, &[(true, "With Edits"), (false, "Original")])).on_hover_text("Drag on the image to set the crop");
         });
+        let mut grow_ok = self.crop_grow_ok;
+        // how far the crop may go: the frame, or past it
+        let reach = if grow_ok { crop_reach(w as f32, h as f32) } else { Rect::from_min_size(Pos2::ZERO, vec2(w as f32, h as f32)) };
+        let (lo_x, lo_y, hi_x, hi_y) = (reach.min.x.round() as i64, reach.min.y.round() as i64, reach.max.x.round() as i64, reach.max.y.round() as i64);
+        let (wi, hi) = (w as i64, h as i64);
         let tr = &mut self.stack.transform;
         let _defaults = spin::Defaults::new(&*tr, &Transform::default());
-        let before = tr.crop;
+        let before = (tr.crop, tr.crop_grow);
+        // the whole crop, past the edges included
+        let mut a = tr.crop_area().unwrap_or([tr.crop[0] as i64, tr.crop[1] as i64, tr.crop[2].max(1) as i64, tr.crop[3].max(1) as i64]);
+        let a0 = a;
         group(ui, "Area", |ui| {
-            let r = &mut tr.crop;
             form_row(ui, "Position", |ui| {
-                even_grid(ui, 2, 0.0, |ui, i, size| {
+                even_grid(ui, 2, SPIN_PAIR_W, |ui, i, size| {
                     if i == 0 {
-                        spin(ui, size, &mut r[0], 1.0, |d| d.range(0..=w.saturating_sub(1)).prefix("X  "));
+                        spin(ui, size, &mut a[0], 1.0, |d| d.range(lo_x..=wi - 1).prefix("X  ")).on_hover_text("Left edge, from the left of the frame");
                     } else {
                         // shown up from the bottom of the frame
-                        let mut up = h.saturating_sub(r[1] + r[3]);
-                        if spin(ui, size, &mut up, 1.0, |d| d.range(0..=h.saturating_sub(1)).prefix("Y  ")).on_hover_text("Bottom edge, up from the bottom of the frame").changed() {
-                            r[1] = h.saturating_sub(up + r[3]);
+                        let mut up = hi - (a[1] + a[3]);
+                        if spin(ui, size, &mut up, 1.0, |d| d.range(hi - hi_y..=hi - 1).prefix("Y  ")).on_hover_text("Bottom edge, up from the bottom of the frame").changed() {
+                            a[1] = hi - up - a[3];
                         }
                     }
                 })
             });
-            let h0 = r[3];
+            let h0 = a[3];
             form_row(ui, "Size", |ui| {
-                even_grid(ui, 2, 0.0, |ui, i, size| {
-                    let max = if i == 0 { w } else { h };
-                    spin(ui, size, &mut r[2 + i], 1.0, |d| d.range(1..=max).prefix(if i == 0 { "W  " } else { "H  " }));
+                even_grid(ui, 2, SPIN_PAIR_W, |ui, i, size| {
+                    let max = if i == 0 { hi_x - lo_x } else { hi_y - lo_y };
+                    spin(ui, size, &mut a[2 + i], 1.0, |d| d.range(1..=max).prefix(if i == 0 { "W  " } else { "H  " }));
                 })
             });
             // a new height keeps the bottom edge, as Y counts from there
-            if r[3] != h0 {
-                r[1] = (r[1] + h0).saturating_sub(r[3]);
+            if a[3] != h0 {
+                a[1] += h0 - a[3];
             }
-            r[2] = r[2].min(w.saturating_sub(r[0])).max(1);
-            r[3] = r[3].min(h.saturating_sub(r[1])).max(1);
             let locks: Vec<(AspectLock, &str)> = AspectLock::ALL.iter().map(|l| (*l, l.label())).collect();
             form_row(ui, "Aspect", |ui| combo(ui, "croplock", &mut self.crop_lock, &locks));
             form_row(ui, "", |ui| {
                 if wide_button(ui, egui::Button::new("Select Whole Frame")).clicked() {
-                    *r = [0, 0, w, h];
+                    a = [0, 0, wi, hi];
                 }
             });
         });
+        group(ui, "Past the Edges", |ui| {
+            form_row(ui, "", |ui| {
+                check(ui, &mut grow_ok, "Crop can make the canvas bigger").on_hover_text("Drag the crop past the frame's edges to add canvas, as in Photoshop")
+            });
+            ui.add_enabled_ui(grow_ok, |ui| {
+                form_row(ui, "Fill", |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if radio(ui, tr.crop_fill_transparent, "Transparent").clicked() {
+                            tr.crop_fill_transparent = true;
+                        }
+                        ui.add_space(10.0);
+                        if radio(ui, !tr.crop_fill_transparent, "Colour").clicked() {
+                            tr.crop_fill_transparent = false;
+                        }
+                        ui.add_enabled_ui(!tr.crop_fill_transparent, |ui| colour_btn(ui, &mut tr.crop_fill));
+                    })
+                    .response
+                    .on_hover_text("What fills the canvas past the frame")
+                });
+                let res = if tr.crop_grows() || (a[0] < 0 || a[1] < 0 || a[0] + a[2] > wi || a[1] + a[3] > hi) {
+                    format!("{}×{}, bigger than the frame", a[2], a[3])
+                } else {
+                    "Inside the frame".to_string()
+                };
+                form_row(ui, "Result", |ui| cell(ui, vec2(ui.available_width(), CHIP_H), |ui| hint(ui, &res)));
+            });
+        });
+        if grow_ok != self.crop_grow_ok {
+            self.crop_grow_ok = grow_ok;
+            theme::set_setting("crop_grow", if grow_ok { "1" } else { "0" });
+        }
+        // keep it where it may go: inside the reach, and over the frame (a
+        // crop that's off is only tidied once it's edited)
+        let edited = a != a0;
+        a[2] = a[2].clamp(1, hi_x - lo_x);
+        a[3] = a[3].clamp(1, hi_y - lo_y);
+        a[0] = a[0].clamp(lo_x, hi_x - a[2]);
+        a[1] = a[1].clamp(lo_y, hi_y - a[3]);
+        if edited || (tr.crop_on && a != a0) || (!grow_ok && tr.crop_grows()) {
+            tr.set_crop_area(a, w, h);
+        }
         let mut detect = false;
         group(ui, "Auto-Trim", |ui| {
             form_row(ui, "Tolerance", |ui| {
@@ -14838,12 +14983,15 @@ impl GifKitApp {
         if detect {
             if let Some(a) = &self.base {
                 match ops::auto_trim_rect(a, self.trim_tol) {
-                    Some((x, y, w, h)) => self.stack.transform.crop = [x, y, w, h],
+                    Some((x, y, w, h)) => {
+                        self.stack.transform.crop = [x, y, w, h];
+                        self.stack.transform.crop_grow = [0; 4];
+                    }
                     None => self.error("Nothing to trim"),
                 }
             }
         }
-        if self.stack.transform.crop != before {
+        if (self.stack.transform.crop, self.stack.transform.crop_grow) != before {
             self.stack.transform.crop_on = true;
         }
     }
@@ -17628,11 +17776,11 @@ fn apply_aspect(fixed: Pos2, mut pt: Pos2, aspect: Option<f32>) -> Pos2 {
 
 /// Scale the box from `fixed` to `pt` (already at the right aspect) down
 /// uniformly until it fits inside the bounds.
-fn fit_aspect_in_bounds(fixed: Pos2, pt: Pos2, b: (f32, f32)) -> Pos2 {
+fn fit_aspect_in_bounds(fixed: Pos2, pt: Pos2, b: Rect) -> Pos2 {
     let fixed = clamp_pt(fixed, b);
     let (dx, dy) = (pt.x - fixed.x, pt.y - fixed.y);
-    let room_x = if dx >= 0.0 { b.0 - fixed.x } else { fixed.x };
-    let room_y = if dy >= 0.0 { b.1 - fixed.y } else { fixed.y };
+    let room_x = if dx >= 0.0 { b.max.x - fixed.x } else { fixed.x - b.min.x };
+    let room_y = if dy >= 0.0 { b.max.y - fixed.y } else { fixed.y - b.min.y };
     let mut k: f32 = 1.0;
     if dx.abs() > room_x {
         k = k.min(room_x / dx.abs());
@@ -17643,14 +17791,153 @@ fn fit_aspect_in_bounds(fixed: Pos2, pt: Pos2, b: (f32, f32)) -> Pos2 {
     pos2(fixed.x + dx * k.max(0.0), fixed.y + dy * k.max(0.0))
 }
 
-fn clamp_pt(pt: Pos2, b: (f32, f32)) -> Pos2 {
-    pos2(pt.x.clamp(0.0, b.0), pt.y.clamp(0.0, b.1))
+fn clamp_pt(pt: Pos2, b: Rect) -> Pos2 {
+    pos2(pt.x.clamp(b.min.x, b.max.x), pt.y.clamp(b.min.y, b.max.y))
 }
 
 /// Rectangle tool: draw new (if `allow_new`), move, or resize from corners.
 /// When `allow_new` is false the rect may extend outside the bounds (overlays).
 #[allow(clippy::too_many_arguments)]
-fn rect_tool(drag: &mut Option<DragMode>, started: bool, dragged: bool, stopped: bool, resp: &egui::Response, m: &Mapper, r: &mut [f32; 4], bounds: (f32, f32), aspect: Option<f32>, allow_new: bool) {
+/// The space to add (top, right, bottom, left) to put an `inner`-sized
+/// picture on a canvas of `size`, placed by `anchor` (column, row 0..=2, as
+/// Photoshop's Canvas Size): the far side gets the odd pixel when centred.
+fn canvas_pad(inner: (u32, u32), size: [u32; 2], anchor: (u8, u8)) -> [u32; 4] {
+    let split = |extra: u32, a: u8| -> (u32, u32) {
+        let before = match a {
+            0 => 0,
+            1 => extra / 2,
+            _ => extra,
+        };
+        (before, extra - before)
+    };
+    let (l, r) = split(size[0].saturating_sub(inner.0), anchor.0);
+    let (t, b) = split(size[1].saturating_sub(inner.1), anchor.1);
+    [t, r, b, l]
+}
+
+/// Nine squares for where the picture sits on a bigger canvas: the chosen
+/// one filled, arrows on the others pointing where the canvas grows.
+fn anchor_grid(ui: &mut egui::Ui, anchor: &mut (u8, u8)) -> egui::Response {
+    let pal = *p();
+    let cell = 22.0;
+    let gap = 3.0;
+    let side = cell * 3.0 + gap * 2.0;
+    let (rect, mut resp) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
+    for row in 0..3u8 {
+        for col in 0..3u8 {
+            let r = Rect::from_min_size(rect.min + vec2(col as f32 * (cell + gap), row as f32 * (cell + gap)), vec2(cell, cell));
+            let id = resp.id.with((col, row));
+            let c = ui.interact(r, id, Sense::click());
+            if c.clicked() {
+                *anchor = (col, row);
+                resp.mark_changed();
+            }
+            let on = *anchor == (col, row);
+            let fill = if on {
+                pal.highlight
+            } else if c.hovered() {
+                pal.button_hover
+            } else {
+                pal.button
+            };
+            ui.painter().rect(r, 3.0, fill, Stroke::new(1.0, pal.border), egui::StrokeKind::Inside);
+            if on {
+                ui.painter().rect_filled(r.shrink(7.0), 1.5, Color32::WHITE);
+            } else {
+                // an arrow away from the anchor: the way the canvas grows
+                let d = vec2(col as f32 - anchor.0 as f32, row as f32 - anchor.1 as f32);
+                if d.length() <= 1.5 {
+                    let dir = d.normalized();
+                    let c0 = r.center() - dir * 4.0;
+                    let tip = r.center() + dir * 5.0;
+                    let stroke = Stroke::new(1.5, if ui.is_enabled() { pal.fg } else { pal.fg_muted });
+                    ui.painter().line_segment([c0, tip], stroke);
+                    let side_v = vec2(-dir.y, dir.x) * 3.0;
+                    ui.painter().line_segment([tip, tip - dir * 3.5 + side_v], stroke);
+                    ui.painter().line_segment([tip, tip - dir * 3.5 - side_v], stroke);
+                }
+            }
+        }
+    }
+    resp.on_hover_text("Where the picture sits on the bigger canvas")
+}
+
+/// How far a crop may reach past a `w` × `h` frame: as far again on every
+/// side, and never a canvas past the largest size GIFkit makes.
+fn crop_reach(w: f32, h: f32) -> Rect {
+    let side = stack::MAX_SIDE as f32;
+    let gx = w.min(((side - w) / 2.0).max(0.0));
+    let gy = h.min(((side - h) / 2.0).max(0.0));
+    Rect::from_min_max(pos2(-gx, -gy), pos2(w + gx, h + gy))
+}
+
+/// The parts of `a` outside `b` (up to four bands).
+fn rect_minus(a: Rect, b: Rect) -> Vec<Rect> {
+    let mut out = Vec::new();
+    if !a.intersects(b) {
+        out.push(a);
+        return out;
+    }
+    let mid_top = a.min.y.max(b.min.y);
+    let mid_bot = a.max.y.min(b.max.y);
+    if a.min.y < b.min.y {
+        out.push(Rect::from_min_max(a.min, pos2(a.max.x, b.min.y)));
+    }
+    if a.max.y > b.max.y {
+        out.push(Rect::from_min_max(pos2(a.min.x, b.max.y), a.max));
+    }
+    if a.min.x < b.min.x {
+        out.push(Rect::from_min_max(pos2(a.min.x, mid_top), pos2(b.min.x, mid_bot)));
+    }
+    if a.max.x > b.max.x {
+        out.push(Rect::from_min_max(pos2(b.max.x, mid_top), pos2(a.max.x, mid_bot)));
+    }
+    out.retain(|r| r.is_positive());
+    out
+}
+
+/// Snap crop edges within `tol` (image px) of the frame's edges onto them.
+/// Moving keeps the size; resizing snaps only the edges that moved.
+fn snap_crop_edges(r: &mut [f32; 4], drag: Option<DragMode>, fw: f32, fh: f32, tol: f32) {
+    let near = |v: f32, to: f32| (v - to).abs() <= tol && v != to;
+    match drag {
+        Some(DragMode::Move(_)) => {
+            for (pos, size, full) in [(0usize, 2usize, fw), (1, 3, fh)] {
+                if near(r[pos], 0.0) {
+                    r[pos] = 0.0;
+                } else if near(r[pos] + r[size], full) {
+                    r[pos] = full - r[size];
+                }
+            }
+        }
+        Some(DragMode::New(a)) | Some(DragMode::Corner(a)) => {
+            // the corner that doesn't move is `a`: only the other edges snap
+            for (pos, size, full, fixed) in [(0usize, 2usize, fw, a.x), (1, 3, fh, a.y)] {
+                let (lo, hi) = (r[pos], r[pos] + r[size]);
+                let lo_moves = (lo - fixed).abs() > 0.5;
+                let hi_moves = (hi - fixed).abs() > 0.5;
+                let (mut nlo, mut nhi) = (lo, hi);
+                for edge in [0.0, full] {
+                    if lo_moves && near(lo, edge) {
+                        nlo = edge;
+                    }
+                    if hi_moves && near(hi, edge) {
+                        nhi = edge;
+                    }
+                }
+                if nhi - nlo >= 1.0 {
+                    r[pos] = nlo;
+                    r[size] = nhi - nlo;
+                }
+            }
+        }
+        None => {}
+    }
+}
+
+/// Drag out, move or resize the rectangle `r` (x, y, w, h in image px)
+/// inside `bounds` (image px: the frame, or more when a crop may reach past it).
+fn rect_tool(drag: &mut Option<DragMode>, started: bool, dragged: bool, stopped: bool, resp: &egui::Response, m: &Mapper, r: &mut [f32; 4], bounds: Rect, aspect: Option<f32>, allow_new: bool) {
     let clampb = |pt: Pos2| if allow_new { clamp_pt(pt, bounds) } else { pt };
     if started {
         // where the button went down, not where the pointer is once egui decides it's a drag
@@ -17684,21 +17971,21 @@ fn rect_tool(drag: &mut Option<DragMode>, started: bool, dragged: bool, stopped:
                     if let Some(ar) = aspect {
                         // whole pixels at the exact ratio, never past the edge
                         h = (w / ar).round().max(1.0);
-                        while allow_new && w > 1.0 && (mn.y + h > bounds.1 || mn.x + w > bounds.0) {
+                        while allow_new && w > 1.0 && (mn.y + h > bounds.max.y || mn.x + w > bounds.max.x) {
                             w -= 1.0;
                             h = (w / ar).round().max(1.0);
                         }
                     }
                     // keep the fixed corner where it is when the size was adjusted
-                    let x = if b.x < a.x { (a.x.round() - w).max(0.0) } else { mn.x };
-                    let y = if b.y < a.y { (a.y.round() - h).max(0.0) } else { mn.y };
+                    let x = if b.x < a.x { (a.x.round() - w).max(bounds.min.x.round()) } else { mn.x };
+                    let y = if b.y < a.y { (a.y.round() - h).max(bounds.min.y.round()) } else { mn.y };
                     *r = [x, y, w, h];
                 }
                 DragMode::Move(off) => {
                     let (mut nx, mut ny) = ((ip.x - off.x).round(), (ip.y - off.y).round());
                     if allow_new {
-                        nx = nx.clamp(0.0, (bounds.0 - r[2]).max(0.0));
-                        ny = ny.clamp(0.0, (bounds.1 - r[3]).max(0.0));
+                        nx = nx.clamp(bounds.min.x.round(), (bounds.max.x - r[2]).max(bounds.min.x).round());
+                        ny = ny.clamp(bounds.min.y.round(), (bounds.max.y - r[3]).max(bounds.min.y).round());
                     }
                     r[0] = nx;
                     r[1] = ny;

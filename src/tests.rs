@@ -2207,3 +2207,156 @@ fn style_gallery() {
         img.save(format!("{out}/style_{name}.png")).unwrap();
     }
 }
+
+/// A crop reaching past the frame makes a bigger canvas: the frame sits
+/// where the crop puts it, the new space is see-through (or a colour), and
+/// layers, the coordinate map and previews all agree.
+#[test]
+fn crop_past_the_edges_grows_the_canvas() {
+    use crate::shapes::{ShapeKind, ShapeSettings};
+    use crate::stack::{LayerKind, Stack};
+    let a = Animation { frames: (0..2).map(|_| Frame::new(RgbaImage::from_fn(20, 10, |x, y| Rgba([x as u8 * 10, y as u8 * 20, 200, 255])), 5)).collect(), loop_count: None };
+    let mut s = Stack::default();
+    s.transform.crop_on = true;
+    // 4 past the left, 3 past the top, 6 past the right, 7 past the bottom
+    s.transform.set_crop_area([-4, -3, 30, 20], 20, 10);
+    assert_eq!(s.transform.crop, [0, 0, 20, 10]);
+    assert_eq!(s.transform.crop_grow, [3, 6, 7, 4], "top, right, bottom, left");
+    assert_eq!(s.transform.crop_area(), Some([-4, -3, 30, 20]));
+    assert!(s.transform.crop_grows());
+    s.push(LayerKind::Shape(Box::new(ShapeSettings { kind: ShapeKind::Rect, x: 0, y: 0, w: 2, h: 2, fill: [0, 255, 0], ..Default::default() })));
+    let out = s.flatten(&a, &[], None);
+    let f = out.frames[0].image.get();
+    assert_eq!(f.dimensions(), (30, 20));
+    assert_eq!(f.get_pixel(0, 0)[3], 0, "the new canvas is see-through by default");
+    assert_eq!(f.get_pixel(29, 19)[3], 0);
+    assert_eq!(f.get_pixel(4 + 5, 3 + 2).0, [50, 40, 200, 255], "source (5, 2) lands 4 right and 3 down");
+    assert_eq!(f.get_pixel(4, 3).0, [0, 255, 0, 255], "a layer at the frame's corner moves with it");
+    let g = s.transform.geo_map(20, 10);
+    assert_eq!((g.w, g.h), (30.0, 20.0));
+    assert_eq!(g.m.apply(5.0, 2.0), (9.0, 5.0), "the coordinate map agrees with the pixels");
+    // a colour instead
+    s.transform.crop_fill_transparent = false;
+    s.transform.crop_fill = [255, 0, 0];
+    let f = s.flatten(&a, &[], None).frames[0].image.get().clone();
+    assert_eq!(f.get_pixel(0, 0).0, [255, 0, 0, 255]);
+    assert_eq!(f.get_pixel(25, 5).0, [255, 0, 0, 255]);
+    // then resized: the whole canvas is, new space included
+    s.transform.resize_on = true;
+    s.transform.rs_pct = 50.0;
+    assert_eq!(s.flatten(&a, &[], None).frames[0].image.dimensions(), (15, 10));
+    assert_eq!(s.transform.geo_map(20, 10).w, 15.0);
+    s.transform.resize_on = false;
+    // previews at half size reach out by half as much
+    let half = s.transform.scaled(0.5);
+    assert_eq!(half.crop_grow, [2, 3, 4, 2]);
+    // turning the crop off drops the new canvas
+    s.transform.crop_on = false;
+    assert!(!s.transform.crop_grows());
+    assert_eq!(s.flatten(&a, &[], None).frames[0].image.dimensions(), (20, 10));
+}
+
+#[test]
+fn crop_area_splits_at_the_frame() {
+    let mut t = crate::stack::Transform { crop_on: true, ..Default::default() };
+    // inside: nothing past the edges
+    t.set_crop_area([2, 3, 10, 4], 20, 10);
+    assert_eq!((t.crop, t.crop_grow), ([2, 3, 10, 4], [0; 4]));
+    assert!(!t.crop_grows());
+    // past the right only
+    t.set_crop_area([10, 2, 15, 5], 20, 10);
+    assert_eq!((t.crop, t.crop_grow), ([10, 2, 10, 5], [0, 5, 0, 0]));
+    // wider and taller than the frame on every side
+    t.set_crop_area([-1, -2, 23, 15], 20, 10);
+    assert_eq!((t.crop, t.crop_grow), ([0, 0, 20, 10], [2, 2, 3, 1]));
+    // wholly off the frame: moved back until it covers its corner pixel
+    t.set_crop_area([50, 50, 8, 8], 20, 10);
+    assert_eq!(t.crop, [19, 9, 1, 1]);
+    assert_eq!(t.crop_area(), Some([19, 9, 8, 8]));
+    t.set_crop_area([-40, -40, 8, 8], 20, 10);
+    assert_eq!(t.crop, [0, 0, 1, 1]);
+    assert_eq!(t.crop_area(), Some([-7, -7, 8, 8]));
+    // a size of nothing is one pixel
+    t.set_crop_area([3, 3, 0, -5], 20, 10);
+    assert_eq!(t.crop_area(), Some([3, 3, 1, 1]));
+}
+
+/// Projects from before crops could grow open as they were, and the new
+/// settings survive a save.
+#[test]
+fn crop_growth_saves_and_old_projects_open() {
+    let old = r#"{"crop_on": true, "crop": [1, 2, 3, 4]}"#;
+    let t: crate::stack::Transform = serde_json::from_str(old).unwrap();
+    assert_eq!((t.crop, t.crop_grow, t.crop_fill_transparent), ([1, 2, 3, 4], [0; 4], true));
+    let mut t2 = t.clone();
+    t2.crop_grow = [5, 6, 7, 8];
+    t2.crop_fill_transparent = false;
+    t2.crop_fill = [1, 2, 3];
+    let back: crate::stack::Transform = serde_json::from_str(&serde_json::to_string(&t2).unwrap()).unwrap();
+    assert_eq!(back, t2);
+}
+
+/// Crops past the edges with every other frame edit: the size drawn always
+/// matches the coordinate map, and a marked source pixel lands where the
+/// map says (or the new canvas is where it should be).
+#[test]
+fn crop_growth_sweep_agrees_with_the_map() {
+    use crate::stack::Stack;
+    let mut seed = 7u64;
+    let mut rnd = |n: i64| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((seed >> 33) % n.max(1) as u64) as i64
+    };
+    for case in 0..300 {
+        let (fw, fh) = [(1u32, 1u32), (2, 3), (17, 9), (40, 1), (31, 24)][case % 5];
+        let mark = ((rnd(fw as i64)) as u32, (rnd(fh as i64)) as u32);
+        let img = RgbaImage::from_fn(fw, fh, |x, y| if (x, y) == mark { Rgba([255, 0, 0, 255]) } else { Rgba([0, 0, 255, 255]) });
+        let a = Animation { frames: vec![Frame::new(img, 5)], loop_count: None };
+        let mut s = Stack::default();
+        let t = &mut s.transform;
+        t.crop_on = true;
+        let (w, h) = (fw as i64, fh as i64);
+        t.set_crop_area([rnd(2 * w + 3) - w - 1, rnd(2 * h + 3) - h - 1, rnd(2 * w + 2) + 1, rnd(2 * h + 2) + 1], fw, fh);
+        t.crop_fill_transparent = false;
+        t.crop_fill = [0, 255, 0];
+        if rnd(3) == 0 {
+            t.resize_on = true;
+            t.rs_pct = [50.0, 100.0, 200.0][rnd(3) as usize];
+            t.rs_filter = crate::ops::ResizeFilter::Nearest;
+        }
+        if rnd(3) == 0 {
+            t.rot_on = true;
+            t.rot = [0, 90, 180, 270][rnd(4) as usize];
+            t.flip_h = rnd(2) == 0;
+        }
+        if rnd(3) == 0 {
+            t.pad_on = true;
+            t.pad = [rnd(4) as u32, rnd(4) as u32, rnd(4) as u32, rnd(4) as u32];
+        }
+        let desc = format!("case {case}: {fw}x{fh} crop {:?} grow {:?} resize {} rot {} pad {:?}", t.crop, t.crop_grow, t.resize_on, t.rot_on, t.pad);
+        let g = s.transform.geo_map(fw, fh);
+        let out = s.flatten(&a, &[], None).frames[0].image.get().clone();
+        assert_eq!((out.width() as f32, out.height() as f32), (g.w.round(), g.h.round()), "{desc}");
+        // only exact, unscaled cases can be checked pixel for pixel
+        if s.transform.resize_on && s.transform.rs_pct != 100.0 {
+            continue;
+        }
+        let [cx, cy, cw, ch] = s.transform.crop;
+        let inside = mark.0 >= cx && mark.0 < cx + cw && mark.1 >= cy && mark.1 < cy + ch;
+        let (ox, oy) = g.m.apply(mark.0 as f32 + 0.5, mark.1 as f32 + 0.5);
+        let (ox, oy) = (ox.floor() as i64, oy.floor() as i64);
+        if inside {
+            assert!(ox >= 0 && oy >= 0 && (ox as u32) < out.width() && (oy as u32) < out.height(), "mark off the picture: {desc}");
+            assert_eq!(out.get_pixel(ox as u32, oy as u32).0, [255, 0, 0, 255], "mark not where the map says: {desc}");
+        }
+        let reds = out.pixels().filter(|p| p.0 == [255, 0, 0, 255]).count();
+        assert_eq!(reds, inside as usize, "the mark shows once if kept, never if cropped away: {desc}");
+        // the new canvas is the fill: the crop's corners past the frame are green
+        if s.transform.crop_grow[0] > 0 && s.transform.crop_grow[3] > 0 {
+            let (gx, gy) = g.m.apply(cx as f32 - 0.5, cy as f32 - 0.5);
+            if gx >= 0.0 && gy >= 0.0 && (gx as u32) < out.width() && (gy as u32) < out.height() {
+                assert_eq!(out.get_pixel(gx as u32, gy as u32).0, [0, 255, 0, 255], "new canvas top-left: {desc}");
+            }
+        }
+    }
+}

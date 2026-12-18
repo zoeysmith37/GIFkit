@@ -28,7 +28,10 @@ pub(super) const PLATFORMS: [Platform; 6] = [
 /// Shrink `t` so a `w`×`h` frame (before any resize) fits in a square of
 /// `side`. Never makes it bigger.
 pub(super) fn fit_side(t: &mut Transform, (w, h): (u32, u32), side: u32) {
-    let (w, h) = if t.crop_on && t.crop[2] > 0 && t.crop[3] > 0 { (t.crop[2], t.crop[3]) } else { (w, h) };
+    let (w, h) = match t.crop_area() {
+        Some([_, _, cw, ch]) => (cw as u32, ch as u32),
+        None => (w, h),
+    };
     if w.max(h) <= side {
         return;
     }
@@ -54,7 +57,16 @@ pub(super) fn preset_parts(rp: &ReadyPreset, (w, h): (u32, u32), n: usize) -> (O
     let fs = fx.min(fy);
     let sc = |v: i32, f: f32| (v as f32 * f).round() as i32;
     let t = pr.transform.clone().map(|mut t| {
-        t.crop = [(t.crop[0] as f32 * fx) as u32, (t.crop[1] as f32 * fy) as u32, (t.crop[2] as f32 * fx) as u32, (t.crop[3] as f32 * fy) as u32];
+        // the whole crop scales, past the edges included, and is split again
+        // against the new size (rounding can't leave it off the frame)
+        match t.crop_area().filter(|_| t.crop_grows()) {
+            Some(a) => {
+                let sx = |v: i64| (v as f32 * fx).round() as i64;
+                let sy = |v: i64| (v as f32 * fy).round() as i64;
+                t.set_crop_area([sx(a[0]), sy(a[1]), sx(a[2]).max(1), sy(a[3]).max(1)], w, h);
+            }
+            None => t.crop = [(t.crop[0] as f32 * fx) as u32, (t.crop[1] as f32 * fy) as u32, (t.crop[2] as f32 * fx) as u32, (t.crop[3] as f32 * fy) as u32],
+        }
         t
     });
     let mut out = Vec::new();

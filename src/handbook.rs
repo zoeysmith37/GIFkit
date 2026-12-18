@@ -251,6 +251,15 @@ While you move or resize a layer, pink lines show where it lines up with the fra
 
 ## Crop
 Drag on the preview to set the crop. Preview picks whether you see it with your edits or as the original.
+- Drag past the frame's edges to make the canvas bigger, as in Photoshop
+- Fill picks see-through or a colour for the new canvas
+- Edges let go near the frame's snap onto them
+- Turn off Crop can make the canvas bigger to keep the crop inside
+
+## Canvas size
+Resize > Canvas sets a bigger canvas in pixels.
+- Anchor picks where the picture sits. The arrows show where it grows
+- Add space sets each side by hand instead
 
 ## Speed and frames
 - Speed changes the delay of every frame
@@ -454,6 +463,7 @@ impl GifKitApp {
 /// What's new in this version: a headline, a line about it, and the
 /// Handbook topic that explains it.
 const WHATS_NEW: &[(&str, &str, &str)] = &[
+    ("Bigger canvas", "Drag the crop past the frame's edges, or set Canvas Size in Resize", "Frame Edits"),
     ("Adjustment layers", "Levels, Curves and fifteen more, like Photoshop's. Press A or Ctrl+L", "Adjustments"),
     ("Layer groups and styles", "Ctrl+G tucks layers in a folder. The fx button adds stroke, shadow and glow", "Layers"),
     ("Pick several layers", "Ctrl+click or Shift+click in the Layers panel. Hold Alt to change them all", "Layers"),

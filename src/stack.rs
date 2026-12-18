@@ -55,7 +55,14 @@ pub struct Transform {
     pub loop_count: u16,
     // geometry
     pub crop_on: bool,
+    /// the part of the crop inside the frame: x, y, w, h (source px)
     pub crop: [u32; 4],
+    /// how far the crop reaches past the frame's top, right, bottom and left
+    /// edges (source px): a bigger canvas, as Photoshop's crop does
+    pub crop_grow: [u32; 4],
+    /// what fills the canvas past the frame
+    pub crop_fill_transparent: bool,
+    pub crop_fill: [u8; 3],
     pub resize_on: bool,
     pub rs_w: u32,
     pub rs_h: u32,
@@ -107,6 +114,9 @@ impl Default for Transform {
             loop_count: 0,
             crop_on: false,
             crop: [0, 0, 0, 0],
+            crop_grow: [0; 4],
+            crop_fill_transparent: true,
+            crop_fill: [255, 255, 255],
             resize_on: false,
             rs_w: 0,
             rs_h: 0,
@@ -169,11 +179,59 @@ impl Transform {
         let mut t = self.clone();
         let px = |v: u32| if v == 0 { 0 } else { ((v as f32 * s).round() as u32).max(1) };
         t.crop = self.crop.map(px);
+        t.crop_grow = self.crop_grow.map(px);
         t.rs_w = px(self.rs_w);
         t.rs_h = px(self.rs_h);
         t.pad = self.pad.map(px);
         t.pre_scale = s;
         t
+    }
+
+    /// The crop is on and has an area.
+    pub fn crops(&self) -> bool {
+        self.crop_on && self.crop[2] > 0 && self.crop[3] > 0
+    }
+
+    /// The crop reaches past the frame's edges.
+    pub fn crop_grows(&self) -> bool {
+        self.crops() && self.crop_grow.iter().any(|g| *g > 0)
+    }
+
+    /// The whole crop, past the edges included: x, y (negative past the
+    /// top or left), w, h. None when there's no crop.
+    pub fn crop_area(&self) -> Option<[i64; 4]> {
+        self.crops().then(|| {
+            let [t, r, b, l] = self.crop_grow.map(|g| g as i64);
+            let [x, y, w, h] = self.crop.map(|v| v as i64);
+            [x - l, y - t, w + l + r, h + t + b]
+        })
+    }
+
+    /// Set the whole crop (it may reach past the frame, `fw` × `fh`): the
+    /// part inside goes in `crop`, the rest in `crop_grow`. An area wholly
+    /// off the frame is moved back until it covers a pixel of it.
+    pub fn set_crop_area(&mut self, a: [i64; 4], fw: u32, fh: u32) {
+        let (fw, fh) = (fw.max(1) as i64, fh.max(1) as i64);
+        let (w, h) = (a[2].max(1), a[3].max(1));
+        let x = a[0].clamp(1 - w, fw - 1);
+        let y = a[1].clamp(1 - h, fh - 1);
+        let (x0, y0) = (x.max(0), y.max(0));
+        let (x1, y1) = ((x + w).min(fw), (y + h).min(fh));
+        self.crop = [x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32];
+        self.crop_grow = [(y0 - y) as u32, (x + w - x1) as u32, (y + h - y1) as u32, (x0 - x) as u32];
+    }
+
+    /// Put the cropped frame on the bigger canvas the crop reaches out to.
+    fn apply_crop_grow(&self, img: RgbaImage) -> RgbaImage {
+        if !self.crop_grows() {
+            return img;
+        }
+        let [t, r, b, l] = self.crop_grow;
+        let bg = if self.crop_fill_transparent { Rgba([0, 0, 0, 0]) } else { Rgba([self.crop_fill[0], self.crop_fill[1], self.crop_fill[2], 255]) };
+        let (w, h) = img.dimensions();
+        let mut out = RgbaImage::from_pixel(w + l + r, h + t + b, bg);
+        imageops::replace(&mut out, &img, l as i64, t as i64);
+        out
     }
 
     /// Adds canvas around the frames.
@@ -217,7 +275,7 @@ impl Transform {
             let y = self.crop[1].min(h.saturating_sub(1));
             let cw = self.crop[2].clamp(1, w - x);
             let ch = self.crop[3].clamp(1, h - y);
-            img = Some(imageops::crop_imm(src, x, y, cw, ch).to_image());
+            img = Some(self.apply_crop_grow(imageops::crop_imm(src, x, y, cw, ch).to_image()));
         }
         if self.resize_on {
             let (w, h) = cur(&img);
@@ -267,6 +325,12 @@ impl Transform {
             cw = self.crop[2].clamp(1, w - x);
             ch = self.crop[3].clamp(1, h - y);
             g.crop(x as f32, y as f32, cw as f32, ch as f32);
+            if self.crop_grows() {
+                let [t, r, b, l] = self.crop_grow;
+                cw += l + r;
+                ch += t + b;
+                g.offset(l as f32, t as f32, cw as f32, ch as f32);
+            }
         }
         if self.resize_on {
             if let Some((tw, th)) = resize_target(cw, ch, self.rs_w, self.rs_h, self.rs_pct) {
@@ -2281,6 +2345,10 @@ impl Stack {
             }
         }
         let t = self.eff_transform(true);
+        // a crop past the frame's edges is drawn on the CPU
+        if t.crop_grows() {
+            return None;
+        }
         let full = t.geo_map(fw, fh);
         let (ow, oh) = (full.w.round().max(1.0) as u32, full.h.round().max(1.0) as u32);
         let p = t.pre();
